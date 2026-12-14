@@ -82,12 +82,11 @@ data class BookableJourneyItem(
 )
 
 // Configure with your deployed Cloud Run / API Gateway URL, or "http://10.0.2.2:8000" / "http://localhost:8000" for local testing.
-private const val DEFAULT_BACKEND_URL = "https://YOUR_BACKEND_GATEWAY_URL/v2"
+// private const val DEFAULT_BACKEND_URL = "https://YOUR_BACKEND_GATEWAY_URL/v2"
+private const val DEFAULT_BACKEND_URL = "http://localhost:8000"
 
 @HiltViewModel
-class BookingAssistantViewModel
-@Inject
-constructor(
+class BookingAssistantViewModel @Inject constructor(
   private val savedStateHandle: SavedStateHandle,
   private val eventDao: EventDao,
   private val tripDao: TripDao,
