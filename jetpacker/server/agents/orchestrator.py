@@ -26,7 +26,7 @@ from agents.base import (
 )
 from agents.flight import FlightSimulationAgent, SingleFlightSimulationAgent
 from agents.hotel import HotelSimulationAgent, SingleHotelSimulationAgent
-from agents.order import SingleItemPurchaseSimulationAgent
+from agents.order_db import SingleItemPurchaseWithMCPToolingSupportSimulationAgent
 
 
 class ItineraryOrchestratorAgent(BaseSimulationAgent):
@@ -367,7 +367,7 @@ class ItineraryOrchestratorAgent(BaseSimulationAgent):
                 " select the one you'd like to buy:",
                 surface_id=f_title,
             )
-            agent = SingleItemPurchaseSimulationAgent(
+            agent = SingleItemPurchaseWithMCPToolingSupportSimulationAgent(
                 name="single_item_purchase",
                 item_title=f_title,
                 item_data=chosen,

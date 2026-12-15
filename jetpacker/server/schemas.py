@@ -38,6 +38,7 @@ class FlightConfigProposal(pydantic.BaseModel):
 
 class ProductOptionSchema(pydantic.BaseModel):
     id: str
+    category: str
     productName: str
     brand: str
     merchant: str

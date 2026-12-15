@@ -13,13 +13,9 @@ import uvicorn
 from agents.base import SessionState, sessions
 from agents.orchestrator import ItineraryOrchestratorAgent
 from schemas import (
-    ActivityOrDiningProposal,
-    FlightConfigProposal,
-    FlightOptionSchema,
-    HotelConfigProposal,
-    HotelRoomOptionSchema,
     ResponseData,
 )
+from tools.mcp_tools import mcp
 
 
 class BookingAgentLoader(BaseAgentLoader):
@@ -27,6 +23,8 @@ class BookingAgentLoader(BaseAgentLoader):
     def load_agent(self, agent_name: str) -> Any:
         return ItineraryOrchestratorAgent()
 
+# Create the ASGI app from FastMCP (must pass lifespan to FastAPI!)
+mcp_app = mcp.http_app(path="/")
 
 # Inspect ADK's get_fast_api_app signature to support both old and new signatures
 _adk_sig = inspect.signature(get_fast_api_app)
@@ -39,7 +37,11 @@ if "loader" in _adk_sig.parameters:
     _adk_kwargs["loader"] = BookingAgentLoader()
 if "web" in _adk_sig.parameters:
     _adk_kwargs["web"] = False
+if "lifespan" in _adk_sig.parameters:
+    _adk_kwargs["lifespan"] = mcp_app.lifespan
+
 app = get_fast_api_app(**_adk_kwargs)
+app.mount("/mcp", mcp_app)
 
 
 @app.post("/respond")

@@ -9,16 +9,17 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.parallel_agent import ParallelAgent
 from google.adk.events.event import Event
 from google.genai import types
+from mcp.client.streamable_http import streamable_http_client
 
 from agents.base import (
-    BOOKING_ASSISTANT_CATALOG_ID,
+    MCP_SERVER_URL,
+    _GeminiMcpSession,
     SHOPPING_ASSISTANT_CATALOG_ID,
     LIVE_SEAT_PATCH_DELAY_SEC,
     PROGRESSIVE_SKELETON_DELAY_SEC,
     BaseSimulationAgent,
     PaymentMethod,
     _get_genai_client,
-    _resolve_airport,
     calculatePrice,
     generate_order_code,
     decrement_units_left,
@@ -26,9 +27,6 @@ from agents.base import (
     sessions,
 )
 from schemas import (
-    FlightConfigProposal,
-    FlightOptionSchema,
-    ProductOptionSchema,
     PurchaseConfigProposal,
 )
 
@@ -36,7 +34,7 @@ from schemas import (
 def _build_fallback_flight_config() -> dict[str, Any]:
     """Builds a deterministic, route-accurate flight configuration for any trip."""
 
-    category = "Gaming consoles"
+    category = "No category"
     base_fare = 500
 
     tax_rate = 0.2
@@ -131,7 +129,7 @@ def _build_fallback_flight_config() -> dict[str, Any]:
     }
 
 
-class SingleItemPurchaseSimulationAgent(BaseSimulationAgent):
+class SingleItemPurchaseWithMCPToolingSupportSimulationAgent(BaseSimulationAgent):
     name: str = "single_item_purchase"
     item_title: str = "Item"
     item_data: dict[str, Any] = {}
@@ -144,78 +142,88 @@ class SingleItemPurchaseSimulationAgent(BaseSimulationAgent):
         try:
             client = _get_genai_client()
             prompt = (
-                "You are a personal shopping assistant. Find products for the user"
-                " and return them as a PurchaseConfigProposal JSON.\n"
+                "You are a personal shopping assistant. Help the user find products"
+                " in the product catalog and return them as a PurchaseConfigProposal"
+                " JSON. Use ONLY data returned by the catalog tools; never invent"
+                " products, categories, prices or URLs.\n"
                 f"User's request: {self.user_request}\n"
                 f"Additional product details (may be empty): {json.dumps(self.item_data)}\n"
                 "The user's request takes priority over the additional details.\n\n"
-                "HARD CONSTRAINTS (every option must satisfy all of these):\n"
-                "- Every option's price must be within the budget stated in the request.\n"
-                "- Use the currency stated in the request (or the one implied by its"
-                " symbol) for all prices, and set `currency` to its ISO code.\n"
-                "- Exactly 3 options, each from a different brand, unless the request"
-                " names a specific brand.\n"
-                "- Every option must match the category, brand and features named in"
-                " the request.\n"
-                "- For each product fetch only new items. and not used or restroed items.\n"
-                "If the constraints can't all be met, say so in `rationale` instead"
-                " of breaking them.\n\n"
-                "Fields:\n"
-                "- `category`: the product category (e.g. 'Gaming consoles').\n"
-                "- `currency`: the ISO code of the currency used for all prices.\n"
+                "Follow these steps in order:\n\n"
+                "STEP 1 - Extract the constraints from the user's request:\n"
+                "- the kind of product the user wants (e.g. a game console, a"
+                " dinosaur toy);\n"
+                "- the price range as numbers: `minPrice` and `maxPrice`. If only an"
+                " upper budget is stated, use minPrice 0. If no budget is stated,"
+                " use minPrice 0 and maxPrice 10000;\n"
+                "- the product status (new, used or refurbished), if mentioned;\n"
+                "- any other preferences (brand, color, ...).\n\n"
+                "STEP 2 - Call the `query_categories` tool to get the categories that"
+                " exist in the catalog. Pick the single category that best fits the"
+                " requested product and use it exactly as returned (same spelling and"
+                " capitalization). For example, a game console maps to 'Gaming"
+                " console' and a dinosaur toy maps to 'Toys'. If no category fits,"
+                " skip step 3, return an empty `options` list and explain why in"
+                " `rationale`.\n\n"
+                "STEP 3 - Call the `query_products_by_category` tool with:\n"
+                "- `category`: the category chosen in step 2;\n"
+                "- `minPrice` and `maxPrice`: the price range from step 1;\n"
+                "- `limit`: always 3.\n"
+                "Do not call it more than once with the same arguments. If it returns"
+                " fewer than 3 products, use only those and say so in `rationale`.\n\n"
+                "STEP 4 - Fill the PurchaseConfigProposal:\n"
+                "- `category`: the category chosen in step 2.\n"
+                "- `currency`: 'USD' (the catalog prices are in US dollars).\n"
+                "- `statusBadge`: 'Top picks'.\n"
+                "- `searchConstraints`: the constraints from step 1 in a single"
+                " string separated by ' · ', for example: Gaming console · New ·"
+                " Under $500.\n"
+                "- `options`: one entry per product returned by"
+                " `query_products_by_category`, in the same order. Copy every value"
+                " exactly as returned: set `id` from the product's `productId`, and"
+                " copy `category`, `productName`, `brand`, `merchant`, `imgUrl`,"
+                " `baseFare`, `paymentMethods`, `shippingCost`, `estimatedTax`,"
+                " `color`, `badge`, `deliveryEstimate`, `returnPolicy`,"
+                " `liveUpdateAlert`, `stockLeft` and `inStock` as they are. Do not"
+                " change, shorten or translate them, and do not search for images.\n"
                 "- `rationale`: 1 concise sentence explaining how the recommended"
-                " products fit the user's request (never mention 'AI' or 'A2UI').\n"
-                "- put the search constraints from the prompt in a single string \n"
-                " field called `searchConstraints` example: Black · Refurbished · Under $500 .\n"
-                "- `options`: 3 distinct, realistic products, each with a unique"
-                " `id`, `productName`, `brand`, `merchant`, `imgUrl`, `baseFare`, `paymentMethods`, "
-                " `shippingCost`, `estimatedTax`, `color`, `deliveryEstimate`, "
-                " `returnPolicy`, `liveUpdateAlert`, `stockLeft` and a short badge (e.g. 'BEST"
-                " VALUE', 'TOP RATED', 'FASTEST DELIVERY' — never mention 'AI' or"
-                " 'A2UI'). Set `inStock` to true.\n"
-                "- `stockLeft`: the number of units left in stock, only if the"
-                " merchant's page or search result states it (e.g. 'Only 3 left');"
-                " otherwise 0. Never guess it.\n"
-                "- Use Google Search to find each product's `imgUrl`: a direct,"
-                " publicly reachable image URL (ending in .jpg, .png or .webp)"
-                " taken from a search result. The image is shown as a small"
-                " 84x84 dp square thumbnail (center-cropped), so prefer a"
-                " lightweight image: roughly 200-600 px on its longest side and"
-                " well under 200 KB, showing the product alone and centered on a"
-                " plain background. Avoid large originals, banners, lifestyle"
-                " shots, and URLs with big-size parameters. Never guess or invent"
-                " URLs; use an empty string if no real image URL is found.\n"
-                "- Use an empty string, empty list, or 0 for any other field you"
-                " don't know (`variant`, `color`, `liveUpdateAlert`,"
-                " `estimatedTax`, `baseFare`).\n\n"
-                "Before answering, check that every option's price is within the"
-                " user's budget."
+                " products fit the user's request (never mention 'AI', 'A2UI', tools"
+                " or the database). The catalog only contains new products: if the"
+                " user asked for used or refurbished items, or if any other"
+                " constraint could not be met, say so here instead of breaking the"
+                " constraint."
             )
             response = None
-            # Fall back to the next model when one is overloaded (503).
-            for model in (
-                "gemini-4-hydrogen",
-                "gemini-3.6-flash",
-                "gemini-3.1-flash-lite",
-                "gemini-3.8-flash",
-            ):
-                try:
-                    response = await asyncio.to_thread(
-                        client.models.generate_content,
-                        model=model,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
-                            response_schema=PurchaseConfigProposal,
-                            tools=[types.Tool(google_search=types.GoogleSearch())],
-                            temperature=0.3,
-                        ),
-                    )
-                    break
-                except Exception as model_err:  # pylint: disable=broad-exception-caught
-                    print(f"WARN: Gemini model {model} failed: {model_err}")
-                    if model == "gemini-3.8-flash":
-                        raise
+            # The model calls query_categories / query_products_by_category on
+            # the MCP server itself (automatic function calling via the session).
+            async with streamable_http_client(MCP_SERVER_URL) as streams:
+                async with _GeminiMcpSession(*streams[:2]) as mcp_session:
+                    await mcp_session.initialize()
+                    # Fall back to the next model when one fails (503, 429, ...).
+                    for model in (
+                        "gemini-4-hydrogen",
+                        "gemini-3.6-flash",
+                        "gemini-3.1-flash-lite",
+                        "gemini-3.8-flash",
+                    ):
+                        try:
+                            response = await client.aio.models.generate_content(
+                                model=model,
+                                contents=prompt,
+                                config=types.GenerateContentConfig(
+                                    response_mime_type="application/json",
+                                    response_schema=PurchaseConfigProposal,
+                                    tools=[mcp_session],
+                                    temperature=0.3,
+                                ),
+                            )
+                            break
+                        except (
+                            Exception
+                        ) as model_err:  # pylint: disable=broad-exception-caught
+                            print(f"WARN: Gemini model {model} failed: {model_err}")
+                            if model == "gemini-3.8-flash":
+                                raise
             if response and response.text:
                 parsed = json.loads(response.text)
                 if not parsed.get("options"):

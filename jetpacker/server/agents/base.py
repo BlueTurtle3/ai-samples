@@ -14,6 +14,7 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.genai import types
+from mcp import ClientSession
 from zmq import Enum
 
 BOOKING_ASSISTANT_CATALOG_ID = (
@@ -220,3 +221,31 @@ def decrement_units_left(message: str) -> str:
         lambda m: f"Only {max(int(m.group(1)) - 1, 0)} units left in the stock",
         message,
     )
+
+
+# Must match the port the FastAPI app runs on and the "/mcp" mount in main.py.
+MCP_SERVER_URL = "http://127.0.0.1:8000/mcp/"
+
+
+def _drop_bool_additional_properties(schema: Any) -> None:
+    """google-genai's MCP schema converter crashes on `additionalProperties: false`."""
+    if isinstance(schema, dict):
+        if isinstance(schema.get("additionalProperties"), bool):
+            del schema["additionalProperties"]
+        for value in schema.values():
+            _drop_bool_additional_properties(value)
+    elif isinstance(schema, list):
+        for item in schema:
+            _drop_bool_additional_properties(item)
+
+
+class _GeminiMcpSession(ClientSession):
+    """MCP session whose tool schemas can be converted by google-genai."""
+
+    async def list_tools(self, *args: Any, **kwargs: Any):
+        result = await super().list_tools(*args, **kwargs)
+        for tool in result.tools:
+            _drop_bool_additional_properties(
+                getattr(tool, "input_schema", getattr(tool, "inputSchema", None))
+            )
+        return result
